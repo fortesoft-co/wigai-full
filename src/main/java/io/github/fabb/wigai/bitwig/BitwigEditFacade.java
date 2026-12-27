@@ -51,6 +51,8 @@ public class BitwigEditFacade {
         public static final int DIRECT_RESOLUTION = 65536;
         public static final int DIRECT_DISPLAY_AUTO_LIMIT = 64;
         public static final int DIRECT_DEFAULT_LIMIT = 100;
+        public static final double DIRECT_VALUE_TOLERANCE = 0.002;
+        public static final long DIRECT_PUSH_WAIT_MS = 300;
 
         private Constants() {}
     }
@@ -1243,14 +1245,95 @@ public class BitwigEditFacade {
         return result;
     }
 
-    private void focusDirectTarget(int trackIndex, int deviceIndex, String chain, Integer chainDeviceIndex,
-                                   String operation) throws BitwigApiException {
+    /**
+     * Focuses a device for direct parameter access and makes sure the cached values are current.
+     *
+     * <p>For plugins, Bitwig sends normalized values when the cursor arrives at a device but does not report
+     * later changes while the cursor stays there. If the cursor may already be on the target, it is moved to
+     * another device and back so that Bitwig sends the values again.
+     *
+     * @return false if the values could not be refreshed because the project has no other device
+     */
+    private boolean focusDirectTarget(int trackIndex, int deviceIndex, String chain, Integer chainDeviceIndex,
+                                      String operation) throws BitwigApiException {
+        boolean fresh = true;
+        if (chain != null || mayBeFocused(trackIndex, deviceIndex)) {
+            fresh = focusAnotherDevice(trackIndex, deviceIndex, operation);
+        }
+        arriveAtDirectTarget(trackIndex, deviceIndex, chain, chainDeviceIndex, operation);
+        return fresh;
+    }
+
+    private void arriveAtDirectTarget(int trackIndex, int deviceIndex, String chain, Integer chainDeviceIndex,
+                                      String operation) throws BitwigApiException {
         long genBefore = directParamGeneration.get();
         focusTarget(trackIndex, deviceIndex, chain, chainDeviceIndex, operation);
         if (directParamGeneration.get() == genBefore && directParamIds.length == 0) {
             waitFor(() -> directParamGeneration.get() > genBefore, 500);
         }
         settle();
+    }
+
+    private boolean mayBeFocused(int trackIndex, int deviceIndex) {
+        return editDevice.exists().get()
+            && editDevice.position().get() == deviceIndex
+            && trackBank.getItemAt(trackIndex).name().get().equals(editTrack.name().get());
+    }
+
+    /** Moves the private cursor to any other top-level device, preferring one with a different name. */
+    private boolean focusAnotherDevice(int trackIndex, int deviceIndex, String operation) throws BitwigApiException {
+        String name = resolveDevice(trackIndex, deviceIndex, operation).name().get();
+        int[] fallback = null;
+        for (int t = 0; t < trackBank.getSizeOfBank(); t++) {
+            if (!trackBank.getItemAt(t).exists().get()) {
+                continue;
+            }
+            DeviceBank bank = trackDeviceBanks.get(t);
+            for (int d = 0; d < bank.getSizeOfBank(); d++) {
+                Device candidate = bank.getItemAt(d);
+                if ((t == trackIndex && d == deviceIndex) || !candidate.exists().get()) {
+                    continue;
+                }
+                if (!name.equals(candidate.name().get())) {
+                    focusDevice(primary.device, t, d, operation);
+                    return true;
+                }
+                if (fallback == null) {
+                    fallback = new int[]{t, d};
+                }
+            }
+        }
+        if (fallback == null) {
+            return false;
+        }
+        focusDevice(primary.device, fallback[0], fallback[1], operation);
+        return true;
+    }
+
+    /**
+     * Requests display strings, leaving Bitwig's answers in directParamDisplays.
+     *
+     * <p>For plugins, Bitwig answers a request with the text from the previous request and fetches the current
+     * text for the next one, however long the wait. To get current text, call this, refresh the focus, and call
+     * it again.
+     */
+    private void requestDirectDisplays(List<String> ids) {
+        if (directDisplayObserver == null || ids.isEmpty()) {
+            return;
+        }
+        ids.forEach(directParamDisplays::remove);
+        directDisplayObserver.setObservedParameterIds(ids.toArray(new String[0]));
+        try {
+            waitFor(() -> ids.stream().allMatch(directParamDisplays::containsKey), 400);
+            settle();
+        } finally {
+            directDisplayObserver.setObservedParameterIds(null);
+        }
+    }
+
+    private boolean directValueNear(String id, double value) {
+        Double cur = directParamValues.get(id);
+        return cur != null && Math.abs(cur - value) < Constants.DIRECT_VALUE_TOLERANCE;
     }
 
     /**
@@ -1269,7 +1352,7 @@ public class BitwigEditFacade {
         if (lim < 1) {
             throw new BitwigApiException(ErrorCode.INVALID_RANGE, operation, "limit must be >= 1");
         }
-        focusDirectTarget(trackIndex, deviceIndex, chain, chainDeviceIndex, operation);
+        arriveAtDirectTarget(trackIndex, deviceIndex, chain, chainDeviceIndex, operation);
         String[] allIds = directParamIds;
         String needle = (filter == null || filter.isBlank()) ? null : filter.trim().toLowerCase(Locale.ROOT);
         List<String> matched = new ArrayList<>();
@@ -1288,34 +1371,28 @@ public class BitwigEditFacade {
             ? includeDisplay
             : slice.size() <= Constants.DIRECT_DISPLAY_AUTO_LIMIT;
 
-        List<Map<String, Object>> params = new ArrayList<>(slice.size());
-        boolean observing = wantDisplay && !slice.isEmpty() && directDisplayObserver != null;
-        if (observing) {
-            directDisplayObserver.setObservedParameterIds(slice.toArray(new String[0]));
-            waitFor(() -> slice.stream().allMatch(directParamDisplays::containsKey), 400);
-            settle();
+        if (wantDisplay) {
+            requestDirectDisplays(slice);
         }
-        try {
-            for (String id : slice) {
-                Map<String, Object> m = new LinkedHashMap<>();
-                m.put("id", id);
-                m.put("name", directParamNames.getOrDefault(id, ""));
-                Double v = directParamValues.get(id);
-                if (v != null && !Double.isNaN(v)) {
-                    m.put("value", v);
-                }
-                if (wantDisplay) {
-                    String disp = directParamDisplays.get(id);
-                    if (disp != null) {
-                        m.put("display", disp);
-                    }
-                }
-                params.add(m);
+        boolean fresh = focusDirectTarget(trackIndex, deviceIndex, chain, chainDeviceIndex, operation);
+        if (wantDisplay) {
+            requestDirectDisplays(slice);
+        }
+
+        List<Map<String, Object>> params = new ArrayList<>(slice.size());
+        for (String id : slice) {
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("id", id);
+            m.put("name", directParamNames.getOrDefault(id, ""));
+            Double v = directParamValues.get(id);
+            if (v != null && !Double.isNaN(v)) {
+                m.put("value", v);
             }
-        } finally {
-            if (observing) {
-                directDisplayObserver.setObservedParameterIds(null);
+            String disp = wantDisplay ? directParamDisplays.get(id) : null;
+            if (disp != null) {
+                m.put("display", disp);
             }
+            params.add(m);
         }
 
         Map<String, Object> result = new LinkedHashMap<>();
@@ -1329,6 +1406,9 @@ public class BitwigEditFacade {
         result.put("total_count", allIds.length);
         result.put("matched_count", matched.size());
         result.put("offset", start);
+        if (!fresh) {
+            result.put("values_may_be_stale", true);
+        }
         result.put("parameters", params);
         return result;
     }
@@ -1336,6 +1416,10 @@ public class BitwigEditFacade {
     /**
      * Sets a single direct parameter on any device by parameter_id (or unambiguous case-insensitive name).
      * Normalized values in [0, 1] are scaled to [0, DIRECT_RESOLUTION - 1] as required by Bitwig's API.
+     *
+     * <p>With verify, "applied" is true if the device reports the requested value, or a different value than before
+     * (stepped controls snap to the nearest step). The old value is forgotten first so it cannot count as success.
+     * If Bitwig reports nothing and the values cannot be refreshed, "applied" is left out.
      */
     public Map<String, Object> setDirectParameter(int trackIndex, int deviceIndex, String chain,
                                                   Integer chainDeviceIndex, String parameterId, String parameterName,
@@ -1384,53 +1468,57 @@ public class BitwigEditFacade {
         }
 
         final String resolvedId = targetId;
-        boolean observing = directDisplayObserver != null;
-        if (observing) {
-            directParamDisplays.remove(resolvedId);
-            directDisplayObserver.setObservedParameterIds(new String[]{resolvedId});
+        Double valueBefore = directParamValues.remove(resolvedId);
+        double scaled = value * (Constants.DIRECT_RESOLUTION - 1);
+        editDevice.setDirectParameterValueNormalized(resolvedId, scaled, Constants.DIRECT_RESOLUTION);
+
+        Boolean applied = true;
+        if (verify) {
+            List<String> ids = List.of(resolvedId);
+            boolean pushed = waitFor(() -> directValueNear(resolvedId, value), Constants.DIRECT_PUSH_WAIT_MS);
+            requestDirectDisplays(ids);
+            boolean fresh = pushed;
+            if (!pushed) {
+                fresh = focusDirectTarget(trackIndex, deviceIndex, chain, chainDeviceIndex, operation);
+                requestDirectDisplays(ids);
+            }
+            if (fresh && valueBefore != null) {
+                // Bitwig only resends values that differ from the last one it sent.
+                directParamValues.putIfAbsent(resolvedId, valueBefore);
+            }
+            Double after = directParamValues.get(resolvedId);
+            boolean moved = after != null && valueBefore != null && Math.abs(after - valueBefore) > 1e-6;
+            applied = fresh || after != null ? directValueNear(resolvedId, value) || moved : null;
+        } else {
+            settle();
         }
-        try {
-            double scaled = value * (Constants.DIRECT_RESOLUTION - 1);
-            editDevice.setDirectParameterValueNormalized(resolvedId, scaled, Constants.DIRECT_RESOLUTION);
-            boolean applied;
-            if (verify) {
-                applied = waitFor(() -> {
-                    Double cur = directParamValues.get(resolvedId);
-                    return cur != null && !Double.isNaN(cur) && Math.abs(cur - value) < 0.02;
-                });
-                if (observing) {
-                    waitFor(() -> directParamDisplays.containsKey(resolvedId), 300);
-                }
-                settle();
-            } else {
-                settle();
-                applied = true;
-            }
-            Map<String, Object> result = new LinkedHashMap<>();
-            result.put("track_index", trackIndex);
-            result.put("device_index", deviceIndex);
-            if (chain != null) {
-                result.put("chain", chain);
-                result.put("chain_device_index", chainDeviceIndex);
-            }
-            result.put("device", editDevice.name().get());
-            result.put("id", resolvedId);
-            result.put("name", directParamNames.getOrDefault(resolvedId, ""));
-            Double cur = directParamValues.get(resolvedId);
-            if (cur != null && !Double.isNaN(cur)) {
-                result.put("value", cur);
-            }
-            String disp = directParamDisplays.get(resolvedId);
-            if (disp != null) {
-                result.put("display", disp);
-            }
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("track_index", trackIndex);
+        result.put("device_index", deviceIndex);
+        if (chain != null) {
+            result.put("chain", chain);
+            result.put("chain_device_index", chainDeviceIndex);
+        }
+        result.put("device", editDevice.name().get());
+        result.put("id", resolvedId);
+        result.put("name", directParamNames.getOrDefault(resolvedId, ""));
+        Double cur = directParamValues.get(resolvedId);
+        if (cur != null && !Double.isNaN(cur)) {
+            result.put("value", cur);
+        }
+        String display = verify ? directParamDisplays.get(resolvedId) : null;
+        if (display != null) {
+            result.put("display", display);
+        }
+        if (applied != null) {
             result.put("applied", applied);
-            return result;
-        } finally {
-            if (observing) {
-                directDisplayObserver.setObservedParameterIds(null);
-            }
+        } else {
+            result.put("values_may_be_stale", true);
         }
+        if (valueBefore != null) {
+            directParamValues.putIfAbsent(resolvedId, valueBefore);
+        }
+        return result;
     }
 
     /** A single parameter assignment: by page + index, or by name (searched across all pages). */

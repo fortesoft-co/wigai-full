@@ -52,6 +52,13 @@ class BitwigEditFacadeBehaviourTest {
     private final Map<String, Double> directValues = new java.util.LinkedHashMap<>();
     private final Map<String, String> directNames = new java.util.LinkedHashMap<>();
     private DirectParameterValueDisplayObserver directDisplayObserver;
+    private StringArrayValueChangedCallback directIdCb;
+    private DeviceBank deviceBank;
+    /** Display text Bitwig last fetched; a plugin's is only refetched for the next request. */
+    private final Map<String, String> rememberedDisplays = new java.util.HashMap<>();
+    /** False imitates plugins: Bitwig applies a set but does not report it until the device is focused again. */
+    private boolean pushesDirectChanges = true;
+    private java.util.function.DoubleUnaryOperator directSnap = v -> v;
     private DirectParameterNormalizedValueChangedCallback directValCb;
     private DirectParameterDisplayedValueChangedCallback directDispCb;
     private PinnableCursorDevice editDevice;
@@ -91,7 +98,7 @@ class BitwigEditFacadeBehaviourTest {
         transport = mock(Transport.class, RETURNS_DEEP_STUBS);
         TrackBank trackBank = mock(TrackBank.class);
         track = mock(Track.class, RETURNS_DEEP_STUBS);
-        DeviceBank deviceBank = mock(DeviceBank.class);
+        deviceBank = mock(DeviceBank.class);
         device = mock(Device.class, RETURNS_DEEP_STUBS);
 
         when(trackBank.getSizeOfBank()).thenReturn(1);
@@ -144,6 +151,7 @@ class BitwigEditFacadeBehaviourTest {
         AtomicReference<DirectParameterNameChangedCallback> nameCbRef = new AtomicReference<>();
         doAnswer(inv -> {
             idCbRef.set(inv.getArgument(0));
+            directIdCb = inv.getArgument(0);
             return null;
         }).when(editDevice).addDirectParameterIdObserver(any());
         doAnswer(inv -> {
@@ -165,8 +173,10 @@ class BitwigEditFacadeBehaviourTest {
                 for (String id : observed) {
                     Double v = directValues.get(id);
                     if (v != null) {
+                        String current = String.format(java.util.Locale.ROOT, "%.1f %%", v * 100);
+                        String remembered = rememberedDisplays.put(id, current);
                         directDispCb.directParameterDisplayedValueChanged(id,
-                            String.format(java.util.Locale.ROOT, "%.1f %%", v * 100));
+                            pushesDirectChanges || remembered == null ? current : remembered);
                     }
                 }
             }
@@ -176,8 +186,11 @@ class BitwigEditFacadeBehaviourTest {
             String id = inv.getArgument(0);
             double scaled = ((Number) inv.getArgument(1)).doubleValue();
             double res = ((Number) inv.getArgument(2)).doubleValue();
-            double norm = scaled / (res - 1.0);
+            double norm = directSnap.applyAsDouble(scaled / (res - 1.0));
             directValues.put(id, norm);
+            if (!pushesDirectChanges) {
+                return null;
+            }
             if (directValCb != null) {
                 directValCb.directParameterNormalizedValueChanged(id, norm);
             }
@@ -413,5 +426,88 @@ class BitwigEditFacadeBehaviourTest {
             () -> facade.setDirectParameter(0, 0, null, null, "CONTENTS/NOPE", null, 0.5, true));
         assertThrows(BitwigApiException.class,
             () -> facade.setDirectParameter(0, 0, null, null, "CONTENTS/MIX", null, 1.5, true));
+    }
+
+    /** Adds a second device, and makes focusing the first one send its current values as Bitwig does. */
+    private void addSecondDevice() {
+        Device other = mock(Device.class, RETURNS_DEEP_STUBS);
+        when(other.exists().get()).thenReturn(true);
+        when(other.name().get()).thenReturn("Delay");
+        when(deviceBank.getSizeOfBank()).thenReturn(2);
+        when(deviceBank.getItemAt(1)).thenReturn(other);
+        AtomicReference<Device> focused = new AtomicReference<>(device);
+        when(editDevice.position().get()).thenAnswer(i -> focused.get() == other ? 1 : 0);
+        when(editDevice.name().get()).thenAnswer(i -> focused.get() == other ? "Delay" : "Reverb");
+        doAnswer(i -> {
+            Device target = i.getArgument(0);
+            if (focused.getAndSet(target) == target) {
+                return null;
+            }
+            if (target == other) {
+                directIdCb.valueChanged(new String[]{"CONTENTS/TIME"});
+            } else {
+                directIdCb.valueChanged(directNames.keySet().toArray(new String[0]));
+                directValues.forEach((id, v) -> directValCb.directParameterNormalizedValueChanged(id, v));
+            }
+            return null;
+        }).when(editDevice).selectDevice(any());
+    }
+
+    @Test
+    void confirmsDirectSetWhenPluginDoesNotPushTheChange() throws Exception {
+        addSecondDevice();
+        pushesDirectChanges = false;
+        rememberedDisplays.put("CONTENTS/MIX", "50.0 %");
+        Map<String, Object> r = facade.setDirectParameter(0, 0, null, null, "CONTENTS/MIX", null, 0.75, true);
+        assertEquals(true, r.get("applied"));
+        assertEquals(0.75, (Double) r.get("value"), 1e-4);
+        assertEquals("75.0 %", r.get("display"));
+    }
+
+    @Test
+    void doesNotConfirmDirectSetFromStaleValue() throws Exception {
+        addSecondDevice();
+        pushesDirectChanges = false;
+        // The device moved to 0.75 unreported, and ignores the request to return to the value last seen.
+        directValues.put("CONTENTS/MIX", 0.75);
+        directSnap = v -> 0.75;
+        Map<String, Object> r = facade.setDirectParameter(0, 0, null, null, "CONTENTS/MIX", null, 0.5, true);
+        assertEquals(false, r.get("applied"));
+        assertEquals(0.75, (Double) r.get("value"), 1e-4);
+        assertEquals("75.0 %", r.get("display"));
+    }
+
+    @Test
+    void acceptsSteppedDirectParameterThatSnaps() throws Exception {
+        addSecondDevice();
+        pushesDirectChanges = false;
+        directSnap = v -> Math.round(v);
+        Map<String, Object> r = facade.setDirectParameter(0, 0, null, null, "CONTENTS/MIX", null, 0.8, true);
+        assertEquals(true, r.get("applied"));
+        assertEquals(1.0, (Double) r.get("value"), 1e-4);
+    }
+
+    @Test
+    void listsCurrentDirectValuesAndTextAfterUnreportedChange() throws Exception {
+        addSecondDevice();
+        pushesDirectChanges = false;
+        rememberedDisplays.put("CONTENTS/MIX", "50.0 %");
+        directValues.put("CONTENTS/MIX", 0.9);
+        Map<String, Object> r = facade.listDirectParameters(0, 0, null, null, "mix", null, null, null);
+        Map<String, Object> mix = list(r.get("parameters")).get(0);
+        assertEquals(0.9, (Double) mix.get("value"), 1e-9);
+        assertEquals("90.0 %", mix.get("display"));
+        assertNull(r.get("values_may_be_stale"));
+    }
+
+    @Test
+    void withoutAnotherDeviceReportsThatValuesMayBeStale() throws Exception {
+        pushesDirectChanges = false;
+        Map<String, Object> r = facade.setDirectParameter(0, 0, null, null, "CONTENTS/MIX", null, 0.75, true);
+        assertNull(r.get("applied"));
+        assertNull(r.get("value"));
+        assertEquals(true, r.get("values_may_be_stale"));
+        Map<String, Object> l = facade.listDirectParameters(0, 0, null, null, null, null, null, null);
+        assertEquals(true, l.get("values_may_be_stale"));
     }
 }
